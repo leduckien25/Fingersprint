@@ -149,7 +149,7 @@ def test_import_documents_dry_run_and_batch_upsert(tmp_path: Path):
     assert res["total_documents"] == 3
     assert res["upserted_count"] == 3
     assert res["collection_count"] == 3
-    assert res["indexes"] == ["idx_id_unique", "idx_pattern_class", "idx_alignment_axis"]
+    assert res["indexes"] == ["idx_id_unique", "idx_pattern_class"]
 
     client = created_clients[0]
     assert client.closed is True

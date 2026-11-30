@@ -95,7 +95,6 @@ def _ensure_indexes(collection: Any) -> list[str]:
     specs: list[tuple[list[tuple[str, int]], dict[str, Any]]] = [
         ([("id", ASCENDING)], {"name": "idx_id_unique", "unique": True}),
         ([("global_features.pattern_class", ASCENDING)], {"name": "idx_pattern_class"}),
-        ([("global_features.alignment_axis", ASCENDING)], {"name": "idx_alignment_axis"}),
     ]
     created: list[str] = []
     for keys, opts in specs:
