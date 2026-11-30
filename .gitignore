@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+output/
+.env
+*.json
+!tests/fixtures/*.json
+Fingerprint_Req1_1050/
+CSDLDPT03 (1).docx
+
