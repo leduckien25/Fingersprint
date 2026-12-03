@@ -157,6 +157,9 @@ def test_import_documents_dry_run_and_batch_upsert(tmp_path: Path):
     coll = client.collections[("fingerprint_db", "fingerprints")]
     assert coll.deleted_all is True
     assert coll.bulk_calls == [2, 1]
+    assert coll.docs["sample_1"]["url"] == (
+        "https://cdn.jsdelivr.net/gh/leduckien25/SOCOFing_Filtered_3000@main/sample_1.BMP"
+    )
 
 
 def test_load_documents_rejects_missing_required_keys(tmp_path: Path):

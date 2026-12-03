@@ -26,6 +26,7 @@ else:
 _ROOT_DIR = Path(__file__).resolve().parent.parent
 _DEFAULT_INPUT_DIR = _ROOT_DIR / "output"
 _DEFAULT_URI = "mongodb://localhost:27017"
+_DEFAULT_URL_BASE = "https://cdn.jsdelivr.net/gh/leduckien25/SOCOFing_Filtered_3000@main"
 _REQUIRED_KEYS = ("global_features", "local_features")
 
 
@@ -62,7 +63,7 @@ def _mask_uri(uri: str) -> str:
     return re.sub(r"://([^/:@]+):([^/@]+)@", r"://\1:***@", uri)
 
 
-def _load_documents(input_dir: Path) -> list[dict[str, Any]]:
+def _load_documents(input_dir: Path, url_base: str = _DEFAULT_URL_BASE) -> list[dict[str, Any]]:
     """Load and validate all exported fingerprint JSON files from input_dir."""
     if not input_dir.is_dir():
         raise FileNotFoundError(
@@ -74,6 +75,7 @@ def _load_documents(input_dir: Path) -> list[dict[str, Any]]:
     if not files:
         raise FileNotFoundError(f"No .json files found in {input_dir}")
 
+    base = url_base.rstrip("/")
     docs: list[dict[str, Any]] = []
     for path in files:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -85,7 +87,8 @@ def _load_documents(input_dir: Path) -> list[dict[str, Any]]:
         doc_id = payload.get("id") or path.stem
         if not isinstance(doc_id, str) or not doc_id:
             raise ValueError(f"Derived 'id' must be a non-empty string in {path.name}")
-        docs.append({"id": doc_id, **payload})
+        doc_url = payload.get("url") or f"{base}/{doc_id}.BMP"
+        docs.append({"id": doc_id, "url": doc_url, **payload})
 
     return docs
 
@@ -108,6 +111,7 @@ def import_documents(
     db_name: str,
     collection_name: str,
     *,
+    url_base: str = _DEFAULT_URL_BASE,
     batch_size: int = 200,
     timeout_ms: int = 5000,
     drop: bool = False,
@@ -117,7 +121,7 @@ def import_documents(
 ) -> dict[str, Any]:
     """Load JSON documents and bulk-upsert them into MongoDB by unique 'id'."""
     t0 = time.perf_counter()
-    docs = _load_documents(input_dir)
+    docs = _load_documents(input_dir, url_base=url_base)
     step = max(1, batch_size)
 
     summary: dict[str, Any] = {
@@ -225,6 +229,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Validate JSON files without connecting or writing to MongoDB.",
     )
+    parser.add_argument(
+        "--url-base",
+        type=str,
+        default=_DEFAULT_URL_BASE,
+        help="Base URL prefix stored as 'url' in MongoDB (<url-base>/<id>.BMP).",
+    )
     return parser
 
 
@@ -242,6 +252,7 @@ def main(argv: list[str] | None = None) -> int:
             uri=uri,
             db_name=args.db,
             collection_name=args.collection,
+            url_base=args.url_base,
             batch_size=args.batch_size,
             timeout_ms=args.timeout_ms,
             drop=args.drop,
