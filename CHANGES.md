@@ -166,3 +166,112 @@ Lý do chọn trọng số và số liệu kiểm chứng trên 1050 ảnh: READ
 
 Không cần trích lại đặc trưng hay nạp lại MongoDB: chỉ dùng các trường đã có
 (`orientation_field/valid/reliability`, `singular_points.core`, `pattern_class`, `local_features`).
+
+---
+
+## 5. Cập nhật 03/12/2026 – tìm kiếm bằng cosine + truy vấn theo cụm (Lecture 7)
+
+Thay cách xếp hạng ở mục 4 (trộn điểm `0,8·S_global + 0,2·S_local`) bằng đúng mô hình của Lecture 7 – Vector database
+and Clustering, **không còn trọng số phải chọn từ dữ liệu**:
+
+1. Mỗi ảnh → vector đặc trưng `v = [r·cos 2θ, r·sin 2θ]` của 144 ô trường hướng (r = độ tin cậy, ô nền r = 0), `‖v‖ = 1`.
+2. K-Means++ (k = 8) trên các vector → `cluster_id` + 8 tâm cụm.
+3. Truy vấn: `d_k = ‖v_q − c_k‖` tới 8 tâm → dò 3 cụm gần nhất (multi-probe).
+4. `sim(q, d) = Σ qᵢ·dᵢ / (‖q‖·‖d‖)` (cosine) với mọi ảnh trong 3 cụm → sắp giảm dần → 5 ảnh đầu.
+
+| File | Nội dung |
+|---|---|
+| `src/fingerprint_extractor/search.py` | Viết lại: `FingerprintSearchEngine` giữ ma trận vector (N × 288), `probe_clusters` (dò cụm), `search_features` (cosine + sắp xếp); bỏ vòng so minutiae và trộn điểm; `SearchConfig(top_k, use_clusters, n_probe)`; `Candidate(rank, id, path, score, cluster_id)`; `SearchResult.clusters`; store đọc `cluster_meta` (MongoDB) hoặc `output/clustering/` (JSON); tự so toàn bộ nếu thiếu mô hình cụm loại `orientation` |
+| `src/fingerprint_extractor/clustering.py` | Thêm `orientation_vector` và `method="orientation"` cho `fit_clusters` / `vectorize_for_model` / `ClusterModel` (trường `method`; mặc định `"mixed"` = cách cũ của Kiên, giữ nguyên) |
+| `scripts/cluster_dataset.py` | Thêm `--method` (mặc định `orientation`, k = 8 nếu không truyền `--k`) |
+| `src/fingerprint_extractor/matching.py` | `orientation_search` viết lại dạng véc-tơ (cùng kết quả, nhanh hơn 4–5 lần); `OrientationDB.cluster_id`, `subset()`. Module này **không còn dùng** trong tìm kiếm |
+| `app.py`, `scripts/search.py` | Hiện độ tương đồng cosine, cụm của từng ảnh và các cụm đã dò; bỏ `--detail` / điểm thành phần |
+| `scripts/evaluate.py` (mới) | Đánh giá theo cụm vs so toàn bộ (README mục 5) |
+| `tests/test_cluster_search.py` (mới) | 4 test: vector trường hướng, cosine = tổng r_q·r_d·cos 2Δθ và ‖q−d‖² = 2 − 2·sim, dò đúng cụm, tự so toàn bộ |
+| `README.md` | Viết lại mục 5; thêm Bước 3b (phân cụm); cập nhật ví dụ lệnh tìm kiếm |
+
+Kết quả trên 1050 ảnh (theo cụm / so toàn bộ): ảnh có sẵn đứng hạng 1 100% / 100%; 4 ảnh còn lại cùng kiểu vân 84,9% /
+84,8% (ngẫu nhiên 43,9%), cùng tay + loại ngón 48,2% / 48,3% (ngẫu nhiên 11,9%); top 5 trùng 99,8%; so 39,6% CSDL.
+So với cách trộn điểm cũ: độ giống nội dung tương đương (85,5% / 48,7%), nhưng nhận ra ảnh **cùng ngón bị xoay** kém hơn
+(xoay ≤ 5°: hạng 1 68% thay vì 90%) vì không còn căn chỉnh và so minutiae – không thuộc yêu cầu Phần 4.
+
+Test: 31 đạt / 3 bỏ qua.
+
+**Đã ghi lên MongoDB Atlas (03/12/2026):** `python scripts\cluster_dataset.py --source json --method orientation --save-to-mongodb`
+→ thay mô hình `mixed` k = 4 của Kiên bằng mô hình `orientation` k = 8: `cluster_meta.kmeans_model` (method `orientation`,
+8 tâm cụm 288 chiều) và `cluster_id` của 1050/1050 document (khớp `output/clustering/cluster_assignments.json`).
+Kích thước cụm: 100, 113, 123, 136, 158, 147, 94, 179. Phân cụm chạy lại cho kết quả giống hệt bản trước đó (1050/1050,
+tâm cụm lệch 0,0), nên số liệu trong báo cáo không đổi. Tìm kiếm từ MongoDB giờ dò 3/8 cụm (370/1050 ảnh với ảnh thử
+`114_xoay12_dich4_-5.png`), top 5 như báo cáo.
+Bản sao lưu mô hình cũ: `output/clustering_backup/mongo_mixed_cluster_meta.json`, `mongo_mixed_cluster_ids.json`.
+
+---
+
+## 6. Cập nhật 03/12/2026 – bỏ `orientation_valid` và `triangle_ids` khỏi JSON / MongoDB
+
+Trong 3 trường thêm ở mục 1.1, chỉ giữ trường nào có tác dụng khi lưu trữ hoặc truy vấn. Kiểm tra trên 1050 file `output/*.json`:
+
+| Trường | Kết quả kiểm tra | Quyết định |
+|---|---|---|
+| `orientation_reliability` | Là `r` trong vector tìm kiếm / phân cụm `v = [r·cos2θ, r·sin2θ]` (mục 5). Bỏ đi thì góc "rác" ở ô nền bị đem so | **Giữ** |
+| `orientation_valid` | `orientation.py` đã đặt `r = 0` ở mọi ô không hợp lệ (0 ô vi phạm / 151.200 ô) → `valid × r = r`. Vector chỉ dùng `r`: chênh lệch tối đa 0,0; top 5 giống hệt 1050/1050 ảnh. Chiếm 7,0% dung lượng dữ liệu | **Bỏ** (thừa) |
+| `triangle_ids` | Chỉ `matching.triangle_score` dùng; `matching.py` không còn được tìm kiếm gọi (mục 5). Không có index, không có truy vấn nào đọc. Chiếm 6,2% dung lượng | **Bỏ** (không dùng) |
+
+| File | Nội dung |
+|---|---|
+| `models.py` | `to_dict()` không ghi `orientation_valid`, `triangle_ids` |
+| `clustering.py`, `search.py` | Trọng số `w = orientation_reliability` (bỏ nhân `orientation_valid`); trace `n_valid_blocks` → `n_blocks_used` (số ô có r > 0) |
+| `matching.py` | Bỏ `triangle_score`, `LocalMatch.s_tri`; `local_score = 0,5·S_minu + 0,3·S_rc` (module vẫn không dùng trong tìm kiếm) |
+| `tests/*` | Bỏ kiểm tra 2 trường; ô nền trong test = `r = 0` |
+| `README.md`, `SCHEMA.md` | Bỏ 2 trường; ghi lý do giữ `orientation_reliability` |
+
+Test: 31 đạt / 3 bỏ qua.
+
+**Dữ liệu (đã làm 03/12/2026):** thuật toán trích rút không đổi, chỉ bớt 2 khóa, nên xóa 2 trường trên dữ liệu có sẵn
+(không trích lại; không dùng `import_mongodb.py --drop` vì `ReplaceOne` xóa mất `cluster_id` đã ghi trên Atlas):
+
+- `output/*.json`: 1050 file đã bỏ 2 trường.
+- MongoDB Atlas `fingerprint_db.fingerprints`:
+  `updateMany({}, {$unset: {"global_features.orientation_valid": "", "local_features.triangle_ids": ""}})` → 1050/1050 document;
+  `cluster_id`, `path` và 4 index giữ nguyên; `global_features` + `local_features` khớp `output/*.json` 1050/1050.
+- Tìm kiếm thử ảnh `114_xoay12_dich4_-5.png` (MongoDB và JSON): top 5 giống bảng kết quả trong `Phan4_abc.docx`.
+
+`Phan4_abc.docx`: bỏ `orientation_valid`, `triangle_ids` khỏi bảng các bước; "ô hợp lệ" → "ô có vân (r > 0)";
+`triangle_ids = [53, 38, 48]` → "Mã minutiae: 53, 38, 48".
+
+---
+
+## 7. Cập nhật 03/12/2026 – tìm kiếm 2 tầng: lọc bằng cosine, so chi tiết bằng đặc trưng cục bộ
+
+Mục 5 chỉ dùng trường hướng. Thêm tầng 2 để đặc trưng cục bộ (minutiae, số vân, tam giác) tham gia xếp hạng,
+**vẫn không có trọng số**:
+
+1. Tầng 1 (như mục 5): cosine của vector trường hướng với các ảnh trong 3 cụm gần nhất → giữ **30** ảnh sim cao nhất.
+2. Tầng 2: đọc `local_features` của 30 ảnh (MongoDB `{"id": {"$in": [...]}}`), căn chỉnh (thử xoay ±30°, dịch ±12 px
+   theo trường hướng, tinh chỉnh bằng Hough), tính `S_minu`, `S_rc`, `S_tri`.
+3. Bỏ phiếu theo hạng: sim, S_minu, S_rc, S_tri mỗi đặc trưng 1 phiếu `(n_f − hạng) / (n_f − 1)`; điểm = trung bình
+   phiếu; đặc trưng không xác định được không cho phiếu ("có thì xét, không có thì thôi"); bằng điểm → sim cao hơn trước.
+4. Kiểu vân, core, delta, góc trục căn chỉnh chỉ hiển thị, không bỏ phiếu.
+
+| File | Nội dung |
+|---|---|
+| `src/fingerprint_extractor/search.py` | `SearchConfig(fusion="tiered" \| "cosine", n_candidates=30, align_*)`; `_tier2`; `FeatureStore.load_local` (MongoDB `$in`, JSON); `Candidate.sim / tier1_rank / values / votes / n_votes / n_pairs`; trace `tier1`, `tier2`, `timing_ms` |
+| `src/fingerprint_extractor/matching.py` | Thêm `triangle_shape_score` (so hình dạng: cùng loại 3 đỉnh, 3 cạnh lệch ≤ 2 px; đối xứng, ≤ 1) và `rank_fusion` (bỏ phiếu theo hạng, bỏ qua giá trị thiếu); `orientation_arrays` trả `(theta, rel)` |
+| `scripts/search.py`, `app.py` | Hiện điểm, hạng ở tầng 1, giá trị sim / S_minu / S_rc / S_tri và phiếu; `--fusion cosine` để chỉ chạy tầng 1 |
+| `scripts/evaluate.py` | Viết lại: so "2 tầng, theo cụm" / "2 tầng, toàn bộ" / "chỉ tầng 1"; bỏ tiêu chí cùng tay / cùng ngón; ghi `output/evaluation/evaluation.json` (không ghi vào `output/*.json` nữa vì thư mục đó là dữ liệu đặc trưng, bị `import_mongodb.py` và `JsonFeatureStore` đọc) |
+| `tests/test_rank_fusion.py` (mới) | 5 test: bỏ phiếu không trọng số, bỏ qua đặc trưng thiếu, `triangle_shape_score`, đặc trưng tổng thể khác chỉ hiển thị, tầng 2 xếp lại theo đặc trưng cục bộ |
+| `tests/test_cluster_search.py` | Test cosine dùng `fusion="cosine"` |
+| `README.md` | Viết lại mục 5 (thuật toán 2 tầng), ví dụ lệnh tìm kiếm, bảng đánh giá |
+
+Không đổi dữ liệu trên MongoDB: tầng 2 chỉ đọc `local_features` đã có.
+
+Kết quả (`python scripts/evaluate.py`, 1050 ảnh; README mục 5): ảnh có sẵn tự đứng hạng 1 100%; ảnh CSDL bị biến đổi
+nằm trong top 5: xoay ≤ 5° 95% (chỉ tầng 1: 80%), xoay 6–15° 55% (40%); hạng 1: 57% (68%) và 40% (28%);
+thời gian tìm 144 ms/truy vấn (chỉ tầng 1: 1 ms), cộng trích đặc trưng ≈ 115 ms.
+
+Test: 36 đạt / 3 bỏ qua.
+
+`Phan4_abc.docx` (bản trước khi sửa: `Phan4_abc_before_tier.docx` trong thư mục tạm): Hình 4.1 vẽ lại với tầng 1 / tầng 2;
+Bảng 4.1 thêm khối M8 (tầng 2), đổi M8 Hiển thị → M9, M9 Phân cụm → M10; giai đoạn 2 viết lại bước 4–7 (công thức
+S_minu, S_rc, S_tri, phiếu); 4b thêm 4b.5 (tầng 2, Hình 4.7, Bảng 4.10) và 4b.6 (bỏ phiếu, Bảng 4.11), Hình 4.8–4.9 và
+Bảng 4.12 theo kết quả mới; 4c viết lại theo `output/evaluation/evaluation.json`, bỏ tiêu chí cùng tay / cùng ngón.

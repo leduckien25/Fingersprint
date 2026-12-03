@@ -30,8 +30,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("image", type=Path, help="Ảnh vân tay đầu vào")
     p.add_argument("--source", choices=["mongo", "json"], default="mongo",
                    help="Nơi đọc đặc trưng: MongoDB (mặc định) hoặc output/*.json")
+    p.add_argument("--fusion", choices=["tiered", "cosine"], default="tiered",
+                   help="tiered (mặc định): tầng 1 cosine trường hướng -> 30 ứng viên, tầng 2 trường hướng, minutiae, "
+                        "số vân, tam giác bỏ phiếu; cosine: chỉ tầng 1")
     p.add_argument("--trace", type=Path, default=None, help="(Tùy chọn) ghi kết quả trung gian ra JSON")
-    p.add_argument("--detail", action="store_true", help="In thêm điểm thành phần S_global, S_local, S_orient")
     args = p.parse_args(argv)
 
     if not args.image.is_file():
@@ -39,14 +41,32 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     store = JsonFeatureStore(ROOT_DIR / "output") if args.source == "json" else MongoFeatureStore(get_uri())
-    result = FingerprintSearchEngine(store, SearchConfig()).search(args.image, with_trace=args.trace is not None)
+    result = FingerprintSearchEngine(store, SearchConfig(fusion=args.fusion)).search(args.image, with_trace=args.trace is not None)
 
     print(f"Ảnh đầu vào: {args.image.name}")
-    print("5 ảnh giống nhất (độ tương đồng giảm dần):")
-    for c in result.results:
-        tag = (f"  (S_global {c.s_global:.3f}, S_local {(c.s_local or 0):.3f}, S_orient {c.s_orient:.3f}, "
-               f"kiểu {c.pattern_class})") if args.detail else ""
-        print(f"  {c.rank}. {c.path:<34} {c.score:.3f}{tag}")
+    if result.clusters:
+        cl = result.clusters
+        print(f"Tìm theo cụm: dò {len(cl['probed'])}/{cl['k']} cụm gần nhất {cl['probed']}, "
+              f"so với {cl['n_searched']}/{cl['n_total']} ảnh")
+    else:
+        print("So với toàn bộ CSDL")
+    if args.fusion == "cosine":
+        print("5 ảnh giống nhất (độ tương đồng cosine, giảm dần):")
+        for c in result.results:
+            print(f"  {c.rank}. {c.path:<34} {c.score:.4f}   cụm {c.cluster_id}")
+    else:
+        print("5 ảnh giống nhất (độ tương đồng = trung bình phiếu của trường hướng, minutiae, số vân, tam giác; "
+              "giảm dần)")
+        fmt = {"orientation": ("sim", "{:.3f}"), "pattern_class": ("kiểu vân", "{:g}"), "core": ("core", "{:.1f}px"),
+               "delta": ("delta", "{:.1f}px"), "alignment_axis": ("trục", "{:.1f}°"),
+               "minutiae": ("S_minu", "{:.3f}"), "ridge_count": ("S_rc", "{:.3f}"), "triangles": ("S_tri", "{:.3f}")}
+        for c in result.results:
+            vals = "  ".join(f"{fmt[f][0]}=" + ("–" if v is None else fmt[f][1].format(v)) for f, v in c.values.items())
+            vt = " ".join(f"{fmt[f][0]}:" + ("–" if v is None else f"{v:.2f}") for f, v in c.votes.items())
+            t1 = "" if c.tier1_rank is None else f"  (hạng {c.tier1_rank} ở tầng 1)"
+            print(f"  {c.rank}. {c.path:<34} {c.score:.3f}{t1}   cụm {c.cluster_id}")
+            print(f"       giá trị: {vals}")
+            print(f"       phiếu ({c.n_votes}): {vt}")
 
     if args.trace:
         args.trace.write_text(json.dumps({"query": str(args.image), **result.as_dict()},

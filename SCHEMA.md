@@ -14,6 +14,9 @@ Mỗi ảnh vân tay đầu vào xuất ra 1 file `<tên_ảnh>.json` gồm 2 nh
     "orientation_field": [
       [141.0319, 132.7649, "... (12x12 góc độ trong [0, 180))"]
     ],
+    "orientation_reliability": [
+      [0.0, 0.5789, "... (12x12 độ tin cậy trong [0, 1], ô nền = 0)"]
+    ],
     "singular_points": {
       "core": [52, 60],
       "delta": [60, 84]
@@ -41,6 +44,7 @@ Mỗi ảnh vân tay đầu vào xuất ra 1 file `<tên_ảnh>.json` gồm 2 nh
 | Trường JSON | Kết quả đầu ra trong `CSDLDPT03` | Kiểu dữ liệu / Miền giá trị | Có thể `null`? |
 |---|---|---|---|
 | `global_features.orientation_field` | Ma trận trường hướng `12 × 12` (144 góc nghiêng $\theta_{i,j}$) | Mảng `12 × 12` số thực `[0, 180)` (độ) | Không |
+| `global_features.orientation_reliability` | *(thêm cho Phần 4 – không có trong mục Kết quả đầu ra)* Độ tin cậy r của 144 ô, ô nền r = 0 | Mảng `12 × 12` số thực `[0, 1]` | Không |
 | `global_features.singular_points.core` | Tọa độ điểm Core `(x_core, y_core)` hoặc `NULL` | `[x, y]` (số nguyên pixel) hoặc `null` | Có |
 | `global_features.singular_points.delta` | Tọa độ điểm Delta `(x_delta, y_delta)` hoặc `NULL` | `[x, y]` (số nguyên pixel) hoặc `null` | Có |
 | `global_features.pattern_class` | Nhãn kiểu vân nguyên `{0, 1, 2}` | `0` (Cung), `1` (Quai), `2` (Xoáy), hoặc `null` | Có |
@@ -67,6 +71,7 @@ Khi import bằng `import_mongodb.py`, script đọc các file `.json`, giữ ng
   "url": "https://cdn.jsdelivr.net/gh/leduckien25/SOCOFing_Filtered_3000@main/114__F_Left_index_finger.BMP",
   "global_features": {
     "orientation_field": [["..."]],
+    "orientation_reliability": [["..."]],
     "singular_points": { "core": [52, 60], "delta": [60, 84] },
     "pattern_class": 1,
     "alignment_axis": 71.5651

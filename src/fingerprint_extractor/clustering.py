@@ -31,9 +31,14 @@ class ClusterModel:
     centroids: list[list[float]]
     silhouette_score: float
     inertia: float
+    # "mixed": PCA(orientation rotated by alignment axis) + pattern/core/minutiae statistics (original).
+    # "orientation": the same orientation-field vector the search compares (see orientation_vector), so
+    #                "nearest centroid" agrees with "most similar print" and clusters can index the search.
+    method: str = "mixed"
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "method": self.method,
             "k": self.k,
             "ori_mean": self.ori_mean,
             "ori_std": self.ori_std,
@@ -63,6 +68,7 @@ class ClusterModel:
             centroids=[[float(x) for x in row] for row in data["centroids"]],
             silhouette_score=float(data["silhouette_score"]),
             inertia=float(data["inertia"]),
+            method=str(data.get("method", "mixed")),
         )
 
     def save(self, path: str | Path) -> None:
@@ -291,6 +297,23 @@ def extract_raw_feature_blocks(
     return ori_vec, global_vec, local_vec
 
 
+def orientation_vector(features: FingerprintFeatures | dict[str, Any]) -> np.ndarray:
+    """288-d vector [w·cos 2θ, w·sin 2θ] of the 12×12 orientation field, L2-normalised.
+
+    w = orientation_reliability (0 on background blocks, see orientation.py), no rotation by the
+    alignment axis. The dot product of two such vectors is the reliability-weighted mean of
+    cos(2Δθ) – the agreement the search uses in Stage 1 – so clusters group prints whose ridge flow
+    looks alike as seen in the image.
+    """
+    gf = _as_dict(features).get("global_features", {})
+    theta = np.radians(_parse_orientation(gf))
+    rel = np.asarray(gf.get("orientation_reliability", np.ones((12, 12))), dtype=np.float64)
+    w = rel if rel.shape == (12, 12) else np.ones((12, 12))
+    vec = np.concatenate([(w * np.cos(2 * theta)).ravel(), (w * np.sin(2 * theta)).ravel()])
+    norm = float(np.linalg.norm(vec))
+    return vec / norm if norm > 1e-9 else vec
+
+
 def _safe_l2_normalize_rows(mat: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(mat, axis=1, keepdims=True)
     return np.where(norms > 1e-9, mat / norms, 0.0)
@@ -433,52 +456,64 @@ def fit_clusters(
     local_weight: float = 1.0,
     n_init: int = 12,
     seed: int = 42,
+    method: str = "mixed",
 ) -> tuple[ClusterModel, list[int], list[dict[str, Any]]]:
-    """Fit PCA + weighted feature vectors + K-Means++ across records.
+    """Fit feature vectors + K-Means++ across records.
 
+    method="mixed" (default): PCA of the orientation field + weighted global/local statistics.
+    method="orientation": orientation_vector() only – the representation used by the search, for
+    cluster-based (multi-probe) retrieval.
     When k is None, evaluates k in [k_min, k_max] and picks the highest Silhouette score.
     Returns (ClusterModel, cluster_ids_per_record, k_sweep_metrics).
     """
     n = len(records)
     if n < 2:
         raise ValueError(f"Need at least 2 records to cluster, got {n}")
+    if method not in ("mixed", "orientation"):
+        raise ValueError(f"Unknown clustering method: {method!r}")
 
-    ori_list, global_list, local_list = [], [], []
-    for rec in records:
-        o, g, l = extract_raw_feature_blocks(rec)
-        ori_list.append(o)
-        global_list.append(g)
-        local_list.append(l)
+    if method == "orientation":
+        X = np.vstack([orientation_vector(rec) for rec in records])
+        ori_mean = ori_std = meta_mean = meta_std = np.zeros(0)
+        pca_components = np.zeros((0, 0))
+        ori_weight = global_weight = local_weight = 0.0
+    else:
+        ori_list, global_list, local_list = [], [], []
+        for rec in records:
+            o, g, l = extract_raw_feature_blocks(rec)
+            ori_list.append(o)
+            global_list.append(g)
+            local_list.append(l)
 
-    ori_mat = np.vstack(ori_list)
-    global_mat = np.vstack(global_list)
-    local_mat = np.vstack(local_list)
+        ori_mat = np.vstack(ori_list)
+        global_mat = np.vstack(global_list)
+        local_mat = np.vstack(local_list)
 
-    ori_mean = np.mean(ori_mat, axis=0)
-    ori_std = np.where(np.std(ori_mat, axis=0) > 1e-8, np.std(ori_mat, axis=0), 1.0)
-    ori_z = (ori_mat - ori_mean) / ori_std
+        ori_mean = np.mean(ori_mat, axis=0)
+        ori_std = np.where(np.std(ori_mat, axis=0) > 1e-8, np.std(ori_mat, axis=0), 1.0)
+        ori_z = (ori_mat - ori_mean) / ori_std
 
-    n_comp = min(pca_dims, n, ori_z.shape[1])
-    _, _, vt = np.linalg.svd(ori_z, full_matrices=False)
-    pca_components = vt[:n_comp]
+        n_comp = min(pca_dims, n, ori_z.shape[1])
+        _, _, vt = np.linalg.svd(ori_z, full_matrices=False)
+        pca_components = vt[:n_comp]
 
-    meta_mat = np.hstack([global_mat, local_mat])
-    meta_mean = np.mean(meta_mat, axis=0)
-    meta_std = np.where(np.std(meta_mat, axis=0) > 1e-8, np.std(meta_mat, axis=0), 1.0)
+        meta_mat = np.hstack([global_mat, local_mat])
+        meta_mean = np.mean(meta_mat, axis=0)
+        meta_std = np.where(np.std(meta_mat, axis=0) > 1e-8, np.std(meta_mat, axis=0), 1.0)
 
-    X = _transform_blocks(
-        ori_mat,
-        global_mat,
-        local_mat,
-        ori_mean,
-        ori_std,
-        pca_components,
-        meta_mean,
-        meta_std,
-        ori_weight,
-        global_weight,
-        local_weight,
-    )
+        X = _transform_blocks(
+            ori_mat,
+            global_mat,
+            local_mat,
+            ori_mean,
+            ori_std,
+            pca_components,
+            meta_mean,
+            meta_std,
+            ori_weight,
+            global_weight,
+            local_weight,
+        )
 
     sweep_metrics: list[dict[str, Any]] = []
     if k is not None:
@@ -521,12 +556,15 @@ def fit_clusters(
         centroids=centroids.tolist(),
         silhouette_score=round(sil, 4),
         inertia=round(inertia, 4),
+        method=method,
     )
     return model, [int(lbl) for lbl in labels], sweep_metrics
 
 
 def vectorize_for_model(features: FingerprintFeatures | dict[str, Any], model: ClusterModel) -> np.ndarray:
     """Project 1 fingerprint record into the trained clustering vector space."""
+    if model.method == "orientation":
+        return orientation_vector(features)
     ori_vec, global_vec, local_vec = extract_raw_feature_blocks(features)
     X = _transform_blocks(
         ori_vec[None, :],

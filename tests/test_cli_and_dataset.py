@@ -22,7 +22,6 @@ def _assert_matches_target_schema(payload: dict) -> None:
     gf = payload["global_features"]
     assert set(gf.keys()) == {
         "orientation_field",
-        "orientation_valid",
         "orientation_reliability",
         "singular_points",
         "pattern_class",
@@ -35,19 +34,12 @@ def _assert_matches_target_schema(payload: dict) -> None:
         assert isinstance(a_row, list) and len(a_row) == 12
         assert all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= v < 180.0 for v in a_row)
 
-    valid = gf["orientation_valid"]
-    assert isinstance(valid, list) and len(valid) == 12
-    for v_row in valid:
-        assert isinstance(v_row, list) and len(v_row) == 12
-        assert all(type(v) is bool for v in v_row)
-    assert any(any(v_row) for v_row in valid)
-
     rel = gf["orientation_reliability"]
     assert isinstance(rel, list) and len(rel) == 12
-    for r_row, v_row in zip(rel, valid):
+    for r_row in rel:
         assert isinstance(r_row, list) and len(r_row) == 12
         assert all(isinstance(r, (int, float)) and not isinstance(r, bool) and 0.0 <= r <= 1.0 for r in r_row)
-        assert all(r == 0.0 for r, v in zip(r_row, v_row) if not v)
+    assert any(r > 0 for r_row in rel for r in r_row)  # ô nền r = 0; phải có ít nhất 1 ô có vân
 
     sp = gf["singular_points"]
     assert set(sp.keys()) == {"core", "delta"}
@@ -65,7 +57,7 @@ def _assert_matches_target_schema(payload: dict) -> None:
     )
 
     lf = payload["local_features"]
-    assert set(lf.keys()) == {"minutiae", "triangles", "triangle_ids", "ridge_counts"}
+    assert set(lf.keys()) == {"minutiae", "triangles", "ridge_counts"}
 
     minutiae = lf["minutiae"]
     assert isinstance(minutiae, list)
@@ -88,18 +80,6 @@ def _assert_matches_target_schema(payload: dict) -> None:
         assert all(isinstance(a, (int, float)) and not isinstance(a, bool) and 0 < a < 180 for a in (a1, a2, a3))
         assert abs((a1 + a2 + a3) - 180.0) < 0.05
         assert all(type(t) is int and t in (0, 1) for t in (t1, t2, t3))
-
-    # triangle_ids: 3 mã minutiae (1-based), song song với triangles; đỉnh m đối diện cạnh d(m+1)
-    tri_ids = lf["triangle_ids"]
-    assert isinstance(tri_ids, list) and len(tri_ids) == len(triangles)
-    for ids, vec in zip(tri_ids, triangles):
-        assert isinstance(ids, list) and len(ids) == 3 and len(set(ids)) == 3
-        assert all(type(i) is int and 1 <= i <= len(minutiae) for i in ids)
-        pts = [minutiae[i - 1] for i in ids]
-        for m in range(3):
-            assert pts[m][2] == vec[6 + m]  # loại điểm khớp với vector_9
-            a, b = pts[(m + 1) % 3], pts[(m + 2) % 3]
-            assert abs(((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5 - vec[m]) < 1e-3
 
     rc = lf["ridge_counts"]
     assert isinstance(rc, list)

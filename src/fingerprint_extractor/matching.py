@@ -1,27 +1,21 @@
-"""Part 4: similarity computation between a query fingerprint and stored fingerprints.
+"""Part 4: comparing a query fingerprint with stored candidates, feature by feature.
 
-Two stages (coarse -> fine), following report section 2.3 (global set groups prints by shape,
+Used by search.py (two-stage search, report section 2.3: the global set groups prints by shape, the
 local set tells apart prints whose global structure is nearly identical):
 
-Stage 1 (global features, all N stored prints at once)
-    Orientation-field similarity under a grid of rigid transforms (rotation + translation).
-    For every transform the query block grid is rotated/shifted, each query block is matched to
-    the stored block it lands on, and the doubled-angle agreement cos(2*(theta_q + phi - theta_d))
-    is averaged with weights w_q * w_d (validity x reliability). Only blocks that are valid in
-    BOTH prints count. The best transform per stored print gives the score and an alignment guess.
-    Run twice: a SMALL grid (prints compared as they appear -> visual shape similarity S_orient)
-    and a WIDE grid (best placement -> starting alignment for the minutiae comparison).
-    S_global = weighted mean(S_orient, S_class, S_core)  (default weights 1, 0, 0).
+    Stage 1  cosine of orientation vectors inside the probed clusters -> N candidates   (search.py)
+    Stage 2  for each candidate d, one similarity per local feature (this module):
+        alignment : orientation_search (rotation +-30 deg, shift +-12 px) gives a start transform,
+                    refine_alignment refines it with Hough voting over minutia pairs
+        S_minu    = n_pairs^2 / (n_q * n_d), pairs = same type, <= 6 px apart after alignment (2.2a)
+        S_rc      = share of the query's neighbour pairs whose ridge count is confirmed (2.2c)
+        S_tri     = share of triangles (of both prints) with a same-shape triangle in the other print (2.2b):
+                    same vertex types, every side within 2 px (shape is rotation/shift invariant)
+    Fusion   rank_fusion: every feature (orientation, minutiae, ridge count, triangles) ranks the
+             N candidates; the final order is the mean rank (Borda count). No weights: each feature
+             has one vote and the scales of the similarities do not matter.
 
-Stage 2 (local features, the top candidates by S_global only)
-    1. Refine the alignment with Hough voting over minutia pairs near the Stage-1 transform.
-    2. Pair minutiae (same type, within a radius) greedily by distance.
-    3. S_minu = n_pairs^2 / (n_q * n_d)
-    4. S_tri  = share of k-NN triangles whose 3 vertices map onto a stored triangle.
-    5. S_rc   = share of query neighbour pairs whose ridge count agrees (|n_q - n_d| <= 1).
-    S_local = 0.5 S_minu + 0.3 S_rc + 0.2 S_tri.
-
-Final: S = 0.8 S_global + 0.2 S_local  (combine_scores).
+Older helpers (fuse, combine_scores, local_score, ...) are kept for the unit tests only.
 
 Coordinates follow the extractor: x = column, y = row (y axis points down), angles in [0, 180).
 A transform (phi, tx, ty) maps a query point p to  R(phi) (p - c) + c + t,  c = (48, 48),
@@ -36,6 +30,7 @@ from typing import Any, Sequence
 
 import numpy as np
 from scipy.spatial import cKDTree
+from scipy.stats import rankdata
 
 BLOCK = 8
 GRID = 12
@@ -58,12 +53,13 @@ class OrientationDB:
     pattern_class: np.ndarray        # (N,) int, -1 = undetermined
     cos2w: np.ndarray                # (N, 144) cos(2 theta) * w
     sin2w: np.ndarray                # (N, 144) sin(2 theta) * w
-    weight: np.ndarray               # (N, 144) valid * reliability
+    weight: np.ndarray               # (N, 144) reliability (0 = background)
     core: np.ndarray                 # (N, 2) core (x, y) in pixels, NaN = undetermined
+    cluster_id: np.ndarray           # (N,) int, K-Means cluster of the print, -1 = not clustered
 
     @classmethod
     def from_global_docs(cls, docs: Sequence[dict[str, Any]]) -> "OrientationDB":
-        theta, w, pc, core = [], [], [], []
+        theta, w, pc, core, cid = [], [], [], [], []
         for d in docs:
             t, wi = orientation_arrays(d["global_features"])
             theta.append(t)
@@ -72,6 +68,8 @@ class OrientationDB:
             pc.append(-1 if p is None else int(p))
             c = (d["global_features"].get("singular_points") or {}).get("core")
             core.append([np.nan, np.nan] if c is None else [float(c[0]), float(c[1])])
+            k = d.get("cluster_id")
+            cid.append(-1 if k is None else int(k))
         th = np.asarray(theta, dtype=np.float64).reshape(len(docs), -1)
         wt = np.asarray(w, dtype=np.float64).reshape(len(docs), -1)
         return cls(
@@ -82,6 +80,16 @@ class OrientationDB:
             sin2w=(np.sin(2 * th) * wt).astype(np.float32),
             weight=wt.astype(np.float32),
             core=np.asarray(core, dtype=np.float64).reshape(len(docs), 2),
+            cluster_id=np.asarray(cid, dtype=np.int64),
+        )
+
+    def subset(self, rows: np.ndarray) -> "OrientationDB":
+        """The prints at `rows` only (used to search inside the probed clusters)."""
+        rows = np.asarray(rows, dtype=np.int64)
+        return OrientationDB(
+            ids=[self.ids[i] for i in rows], paths=[self.paths[i] for i in rows],
+            pattern_class=self.pattern_class[rows], cos2w=self.cos2w[rows], sin2w=self.sin2w[rows],
+            weight=self.weight[rows], core=self.core[rows], cluster_id=self.cluster_id[rows],
         )
 
     def __len__(self) -> int:
@@ -101,7 +109,6 @@ class Transform:
 @dataclass(slots=True)
 class LocalMatch:
     s_minu: float
-    s_tri: float | None
     s_rc: float | None
     n_pairs: int
     n_query: int
@@ -114,11 +121,10 @@ class LocalMatch:
 # Helpers
 # --------------------------------------------------------------------------------------------
 def orientation_arrays(global_features: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
-    """Return (theta_rad (12,12), weight (12,12)) where weight = valid * reliability."""
+    """Return (theta_rad (12,12), weight (12,12)) where weight = reliability (0 on background blocks)."""
     theta = np.radians(np.asarray(global_features["orientation_field"], dtype=np.float64))
-    valid = np.asarray(global_features.get("orientation_valid", np.ones((GRID, GRID), bool)), dtype=bool)
     rel = np.asarray(global_features.get("orientation_reliability", np.ones((GRID, GRID))), dtype=np.float64)
-    return theta, valid * rel
+    return theta, rel
 
 
 def transform_points(xy: np.ndarray, phi_deg: float, tx: float, ty: float) -> np.ndarray:
@@ -164,20 +170,26 @@ def orientation_search(
     qx, qy, qt, qw = BLOCK_X[mask], BLOCK_Y[mask], q_theta[mask], q_weight[mask]
     total = float(qw.sum())
     n_t = len(transforms)
-    u_c = np.zeros((GRID * GRID, n_t), np.float32)
-    u_s = np.zeros((GRID * GRID, n_t), np.float32)
-    u_w = np.zeros((GRID * GRID, n_t), np.float32)
-    pts = np.stack([qx, qy], axis=1)
-    for t, tr in enumerate(transforms):
-        moved = transform_points(pts, tr.phi, tr.tx, tr.ty)
-        jj = np.rint((moved[:, 0] - BLOCK / 2) / BLOCK).astype(int)
-        ii = np.rint((moved[:, 1] - BLOCK / 2) / BLOCK).astype(int)
-        ok = (jj >= 0) & (jj < GRID) & (ii >= 0) & (ii < GRID)
-        k = ii[ok] * GRID + jj[ok]
-        ang = 2.0 * (qt[ok] + math.radians(tr.phi))
-        np.add.at(u_c[:, t], k, np.cos(ang) * qw[ok])
-        np.add.at(u_s[:, t], k, np.sin(ang) * qw[ok])
-        np.add.at(u_w[:, t], k, qw[ok])
+    # All transforms at once (cost independent of N): move every valid query block centre under every
+    # transform, find the stored block it lands on, and accumulate with one bincount per matrix.
+    phi = np.radians(np.array([tr.phi for tr in transforms], dtype=np.float64))      # (T,)
+    tx = np.array([tr.tx for tr in transforms], dtype=np.float64)
+    ty = np.array([tr.ty for tr in transforms], dtype=np.float64)
+    cphi, sphi = np.cos(phi), np.sin(phi)
+    dx, dy = (qx - CENTER[0])[:, None], (qy - CENTER[1])[:, None]                       # (K, 1)
+    mx = cphi * dx - sphi * dy + CENTER[0] + tx                                          # (K, T)
+    my = sphi * dx + cphi * dy + CENTER[1] + ty
+    jj = np.rint((mx - BLOCK / 2) / BLOCK).astype(np.int64)
+    ii = np.rint((my - BLOCK / 2) / BLOCK).astype(np.int64)
+    ok = (jj >= 0) & (jj < GRID) & (ii >= 0) & (ii < GRID)
+    t_idx = np.broadcast_to(np.arange(n_t), ok.shape)
+    flat = ((ii * GRID + jj) * n_t + t_idx)[ok]                                          # row-major (144, T)
+    ang = (2.0 * (qt[:, None] + phi[None, :]))[ok]
+    w_ok = np.broadcast_to(qw[:, None], ok.shape)[ok]
+    size = GRID * GRID * n_t
+    u_c = np.bincount(flat, weights=np.cos(ang) * w_ok, minlength=size).reshape(GRID * GRID, n_t).astype(np.float32)
+    u_s = np.bincount(flat, weights=np.sin(ang) * w_ok, minlength=size).reshape(GRID * GRID, n_t).astype(np.float32)
+    u_w = np.bincount(flat, weights=w_ok, minlength=size).reshape(GRID * GRID, n_t).astype(np.float32)
 
     num = db.cos2w @ u_c + db.sin2w @ u_s           # (N, T)  sum w_q w_d cos(2 dtheta)
     den = db.weight @ u_w                            # (N, T)  sum w_q w_d
@@ -195,7 +207,7 @@ def orientation_search(
 
 
 # --------------------------------------------------------------------------------------------
-# Stage 2: minutiae alignment, pairing, triangles, ridge counts
+# Stage 2: minutiae alignment, pairing, ridge counts
 # --------------------------------------------------------------------------------------------
 def _minutiae_array(local_features: dict[str, Any]) -> np.ndarray:
     return np.asarray(local_features.get("minutiae", []), dtype=np.float64).reshape(-1, 3)
@@ -268,17 +280,49 @@ def pair_minutiae(
     return pairs
 
 
-def triangle_score(q_tri_ids: Sequence[Sequence[int]], d_tri_ids: Sequence[Sequence[int]],
-                   pairs: dict[int, int]) -> float | None:
-    """Share of distinct query triangles whose paired vertices form a stored triangle."""
-    q_set = {frozenset(t) for t in q_tri_ids}
-    d_set = {frozenset(t) for t in d_tri_ids}
-    if not q_set or not d_set:
+def triangle_shape_score(q_tri: Sequence[Sequence[float]], d_tri: Sequence[Sequence[float]],
+                         side_tol: float = 2.0) -> float | None:
+    """S_tri = (triangles of q with a same-shape triangle in d + triangles of d with one in q) / (n_q + n_d).
+
+    Two triangles have the same shape when their vertex types (t1, t2, t3) are equal and each of the
+    sorted sides d1 <= d2 <= d3 differs by at most `side_tol` px (the angles follow from the sides).
+    The 9-number vector is invariant to rotation and shift, so no alignment is needed.
+    """
+    q = np.unique(np.round(np.asarray(q_tri, dtype=np.float64).reshape(-1, 9), 3), axis=0)
+    d = np.unique(np.round(np.asarray(d_tri, dtype=np.float64).reshape(-1, 9), 3), axis=0)
+    if len(q) == 0 or len(d) == 0:
         return None
-    hit = sum(
-        1 for t in q_set if all(v in pairs for v in t) and frozenset(pairs[v] for v in t) in d_set
-    )
-    return hit / min(len(q_set), len(d_set))
+    same_sides = np.abs(q[:, None, :3] - d[None, :, :3]).max(axis=2) <= side_tol + 1e-9   # (n_q, n_d)
+    same = same_sides & (q[:, None, 6:9] == d[None, :, 6:9]).all(axis=2)
+    # symmetric share in [0, 1]: triangles of q found in d plus triangles of d found in q
+    return float(same.any(axis=1).sum() + same.any(axis=0).sum()) / (len(q) + len(d))
+
+
+def rank_fusion(components: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray]:
+    """Rank voting (Borda count) where a feature votes only if it is determined ("có thì xét").
+
+    components[f][j] = similarity of candidate j for feature f (higher = more similar),
+    NaN = undetermined for this pair (missing in the query or in the candidate).
+    For each feature, the n_f candidates where it is determined are ranked (1 = most similar, ties
+    share the mean rank) and get the vote  p = (n_f - rank) / (n_f - 1)  in [0, 1]  (1 = best);
+    undetermined -> no vote (not evidence of difference, report 2.3). A feature determined for fewer
+    than 2 candidates cannot rank anything and gives no vote.
+    Returns (vote per feature, score = mean of the votes present, number of votes).
+    No weights: every determined feature has one vote and the scales of the similarities do not matter.
+    """
+    votes: dict[str, np.ndarray] = {}
+    for k, v in components.items():
+        v = np.asarray(v, dtype=np.float64)
+        ok = np.isfinite(v)
+        n_f = int(ok.sum())
+        p = np.full(len(v), np.nan)
+        if n_f >= 2:
+            p[ok] = (n_f - rankdata(-v[ok], method="average")) / (n_f - 1)
+        votes[k] = p
+    mat = np.vstack(list(votes.values()))
+    count = np.isfinite(mat).sum(axis=0)
+    score = np.where(count > 0, np.nansum(mat, axis=0) / np.maximum(count, 1), 0.0)
+    return votes, score, count
 
 
 def ridge_count_score(q_rc: Sequence[Sequence[Any]], d_rc: Sequence[Sequence[Any]],
@@ -327,7 +371,6 @@ def match_local(
     s_minu = n * n / (len(mq) * len(md)) if len(mq) and len(md) else 0.0
     return LocalMatch(
         s_minu=s_minu,
-        s_tri=triangle_score(q_local.get("triangle_ids", []), d_local.get("triangle_ids", []), pairs),
         s_rc=ridge_count_score(q_local.get("ridge_counts", []), d_local.get("ridge_counts", []), pairs),
         n_pairs=n,
         n_query=len(mq),
@@ -385,10 +428,10 @@ def fuse_arrays(components: Sequence[np.ndarray], weights: Sequence[float]) -> n
 # --------------------------------------------------------------------------------------------
 # Local score & final combination
 # --------------------------------------------------------------------------------------------
-def local_score(m: LocalMatch, weights: Sequence[float] = (0.5, 0.3, 0.2)) -> float:
-    """S_local = w1*S_minu + w2*S_rc + w3*S_tri (2.2a, 2.2c, 2.2b); missing parts count as 0."""
-    w_minu, w_rc, w_tri = weights
-    return w_minu * m.s_minu + w_rc * (m.s_rc or 0.0) + w_tri * (m.s_tri or 0.0)
+def local_score(m: LocalMatch, weights: Sequence[float] = (0.5, 0.3)) -> float:
+    """S_local = w1*S_minu + w2*S_rc (2.2a, 2.2c); a missing S_rc counts as 0."""
+    w_minu, w_rc = weights
+    return w_minu * m.s_minu + w_rc * (m.s_rc or 0.0)
 
 
 def combine_scores(s_global: float, s_local: float | None, local_weight: float = 0.2) -> float:

@@ -1,4 +1,9 @@
-"""Cluster the 1,050 fingerprint records and output cluster_id assignments + model."""
+"""Cluster the 1,050 fingerprint records and output cluster_id assignments + model.
+
+Default method "orientation" builds the index used by the cluster-based search (search.py):
+    python scripts/cluster_dataset.py                      # -> output/clustering/*.json
+    python scripts/cluster_dataset.py --save-to-mongodb    # + cluster_id per document, cluster_meta
+"""
 
 from __future__ import annotations
 
@@ -19,6 +24,10 @@ from fingerprint_extractor.clustering import ClusterModel, _parse_pattern_code, 
 from fingerprint_extractor.pipeline import extract_features
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+# Default number of clusters for method="orientation" (search index). Measured on the 1,050 prints with
+# multi-probe search over the 3 nearest clusters: k=8 keeps 99.2% of the full-search top-5 while
+# comparing the query with only ~39% of the database (k=4: 99.5% / 76%, k=16: 95.8% / 22%).
+DEFAULT_ORIENTATION_K = 8
 _IMAGE_EXTS = {".bmp", ".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 
 
@@ -219,6 +228,7 @@ def cluster_dataset(
     k_min: int = 4,
     k_max: int = 12,
     pca_dims: int = 16,
+    method: str = "orientation",
     save_to_mongodb: bool = False,
     uri: str | None = None,
     db_name: str = "fingerprint_db",
@@ -284,12 +294,14 @@ def cluster_dataset(
             ids = [doc_id for doc_id, _ in records]
             payloads = [doc for _, doc in records]
 
+            k_fit = k if (k is not None or method != "orientation") else DEFAULT_ORIENTATION_K
             model, cluster_ids, k_sweep = fit_clusters(
                 payloads,
-                k=k,
+                k=k_fit,
                 k_min=k_min,
                 k_max=k_max,
                 pca_dims=pca_dims,
+                method=method,
             )
 
             assignments = []
@@ -326,6 +338,7 @@ def cluster_dataset(
 
     return {
         "source": source,
+        "method": model.method,
         "total_records": len(assignments),
         "selected_k": model.k,
         "silhouette_score": model.silhouette_score,
@@ -375,6 +388,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--k-max", type=int, default=12, help="Max K for auto selection (default: 12).")
     parser.add_argument("--pca-dims", type=int, default=16, help="PCA dimensions for orientation field (default: 16).")
     parser.add_argument(
+        "--method",
+        choices=("orientation", "mixed"),
+        default="orientation",
+        help="orientation (default): cluster the orientation-field vector the search uses (index for "
+        f"cluster-based search, k={DEFAULT_ORIENTATION_K} unless --k is given); mixed: original PCA + statistics vector.",
+    )
+    parser.add_argument(
         "--save-to-mongodb",
         action="store_true",
         help="Write cluster_id back to MongoDB documents and store cluster_meta.",
@@ -408,6 +428,7 @@ def main(argv: list[str] | None = None) -> int:
             k_min=args.k_min,
             k_max=args.k_max,
             pca_dims=args.pca_dims,
+            method=args.method,
             save_to_mongodb=args.save_to_mongodb,
             uri=args.uri,
             db_name=args.db,

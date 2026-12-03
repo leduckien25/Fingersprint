@@ -23,16 +23,14 @@ from fingerprint_extractor.matching import (
     ridge_count_score,
     transform_grid,
     transform_points,
-    triangle_score,
 )
 
 
 def _field(fn) -> dict:
-    """Global-features dict whose 12x12 orientation is fn(x, y) (degrees), all blocks valid."""
+    """Global-features dict whose 12x12 orientation is fn(x, y) (degrees), all blocks reliable."""
     ang = [[fn(8 * j + 4, 8 * i + 4) % 180.0 for j in range(12)] for i in range(12)]
     return {
         "orientation_field": ang,
-        "orientation_valid": [[True] * 12 for _ in range(12)],
         "orientation_reliability": [[1.0] * 12 for _ in range(12)],
         "pattern_class": 1,
     }
@@ -83,7 +81,7 @@ def test_orientation_search_finds_true_print_and_rotation():
 def test_orientation_search_ignores_background_blocks():
     q = _field(lambda x, y: 45.0)
     stored_bg = _field(lambda x, y: 45.0)
-    stored_bg["orientation_valid"] = [[False] * 12 for _ in range(12)]
+    stored_bg["orientation_reliability"] = [[0.0] * 12 for _ in range(12)]   # all background
     db = OrientationDB.from_global_docs([{"id": "bg", "global_features": stored_bg}])
     res = orientation_search(np.radians(np.array(q["orientation_field"])), np.ones((12, 12)), db,
                              transform_grid(0, 5, 0, 4))
@@ -102,17 +100,15 @@ def test_pairing_recovers_known_transform():
     pairs = pair_minutiae(mq, md, true, radius=2.0)
     assert len(pairs) == 40 and all(k == v for k, v in pairs.items())
 
-    lq = {"minutiae": mq.tolist(), "triangle_ids": [], "ridge_counts": []}
-    ld = {"minutiae": md.tolist(), "triangle_ids": [], "ridge_counts": []}
+    lq = {"minutiae": mq.tolist(), "ridge_counts": []}
+    ld = {"minutiae": md.tolist(), "ridge_counts": []}
     m = match_local(lq, ld, Transform(5.0, 0.0, -4.0))
     assert m.n_pairs >= 36 and m.s_minu > 0.8
     assert abs(m.transform.phi - true.phi) <= 2.0
 
 
-def test_triangle_and_ridge_count_scores():
+def test_ridge_count_score():
     pairs = {1: 11, 2: 12, 3: 13, 4: 14}
-    assert triangle_score([[1, 2, 3], [2, 3, 4]], [[11, 12, 13], [12, 13, 99]], pairs) == 0.5
-    assert triangle_score([], [[1, 2, 3]], pairs) is None
     q_rc = [[1, 2, 3], [2, 1, 3], [3, 4, 1], [1, 9, 2]]
     d_rc = [[11, 12, 4], [13, 14, 5]]
     # unique query pairs: (1,2) agree (|3-4|<=1), (3,4) disagree, (1,9) unpaired -> 1/3
@@ -146,9 +142,9 @@ def test_orientation_db_keeps_core_coordinates():
 
 
 def test_local_score_and_final_combination():
-    m = LocalMatch(s_minu=0.3, s_tri=0.1, s_rc=0.2, n_pairs=10, n_query=30, n_stored=30, transform=Transform(0, 0, 0))
-    assert abs(local_score(m) - (0.15 + 0.06 + 0.02)) < 1e-12
-    m.s_tri = m.s_rc = None                                 # undetermined parts count as 0
+    m = LocalMatch(s_minu=0.3, s_rc=0.2, n_pairs=10, n_query=30, n_stored=30, transform=Transform(0, 0, 0))
+    assert abs(local_score(m) - (0.15 + 0.06)) < 1e-12
+    m.s_rc = None                                           # undetermined parts count as 0
     assert abs(local_score(m) - 0.15) < 1e-12
     assert abs(combine_scores(0.9, 0.2, 0.15) - (0.85 * 0.9 + 0.15 * 0.2)) < 1e-12
     assert combine_scores(0.9, None, 0.15) == 0.9           # no local features -> global only

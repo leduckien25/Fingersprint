@@ -144,8 +144,7 @@ class FingerprintFeatures:
         return {
             "global_features": {
                 "orientation_field": ori.angles_deg,
-                # Ô nền / ô mờ (False) không được đem so khi tìm kiếm; độ tin cậy dùng làm trọng số.
-                "orientation_valid": ori.valid_mask,
+                # Độ tin cậy r của từng ô (ô nền r = 0): trọng số trong vector tìm kiếm [r·cos2θ, r·sin2θ].
                 "orientation_reliability": ori.reliability,
                 "singular_points": {
                     "core": [sp.core.x, sp.core.y] if sp.core is not None else None,
@@ -161,12 +160,6 @@ class FingerprintFeatures:
                 ],
                 "triangles": [
                     t.vector_9
-                    for t in loc.triangles.items
-                ],
-                # Mã minutiae (1-based) của 3 đỉnh, cùng thứ tự với vector_9:
-                # triangle_ids[k][m] là đỉnh đối diện cạnh d(m+1) -> dùng để căn chỉnh 2 ảnh khi so khớp.
-                "triangle_ids": [
-                    t.point_ids
                     for t in loc.triangles.items
                 ],
                 "ridge_counts": [
