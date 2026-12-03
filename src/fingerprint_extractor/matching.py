@@ -123,7 +123,12 @@ class LocalMatch:
 def orientation_arrays(global_features: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
     """Return (theta_rad (12,12), weight (12,12)) where weight = reliability (0 on background blocks)."""
     theta = np.radians(np.asarray(global_features["orientation_field"], dtype=np.float64))
-    rel = np.asarray(global_features.get("orientation_reliability", np.ones((GRID, GRID))), dtype=np.float64)
+    rel_raw = global_features.get("orientation_reliability")
+    if rel_raw is None:
+        rel = np.ones((GRID, GRID), dtype=np.float64)
+    else:
+        rel_arr = np.asarray(rel_raw, dtype=np.float64)
+        rel = rel_arr if rel_arr.shape == (GRID, GRID) else np.ones((GRID, GRID), dtype=np.float64)
     return theta, rel
 
 

@@ -28,11 +28,15 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8")
     p = argparse.ArgumentParser(description="Tìm 5 ảnh vân tay giống nhất.")
     p.add_argument("image", type=Path, help="Ảnh vân tay đầu vào")
-    p.add_argument("--source", choices=["mongo", "json"], default="mongo",
+    p.add_argument("--source", choices=["mongo", "mongodb", "json"], default="mongo",
                    help="Nơi đọc đặc trưng: MongoDB (mặc định) hoặc output/*.json")
     p.add_argument("--fusion", choices=["tiered", "cosine"], default="tiered",
                    help="tiered (mặc định): tầng 1 cosine trường hướng -> 30 ứng viên, tầng 2 trường hướng, minutiae, "
                         "số vân, tam giác bỏ phiếu; cosine: chỉ tầng 1")
+    p.add_argument("--n-probe", type=int, default=SearchConfig().n_probe,
+                   help="Số cụm gần nhất được truy vấn (mặc định: 3)")
+    p.add_argument("--no-clusters", action="store_true",
+                   help="Bỏ lọc theo cụm, so với toàn bộ CSDL")
     p.add_argument("--trace", type=Path, default=None, help="(Tùy chọn) ghi kết quả trung gian ra JSON")
     args = p.parse_args(argv)
 
@@ -41,7 +45,16 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     store = JsonFeatureStore(ROOT_DIR / "output") if args.source == "json" else MongoFeatureStore(get_uri())
-    result = FingerprintSearchEngine(store, SearchConfig(fusion=args.fusion)).search(args.image, with_trace=args.trace is not None)
+    try:
+        cfg = SearchConfig(
+            fusion=args.fusion,
+            use_clusters=not args.no_clusters,
+            n_probe=args.n_probe,
+        )
+        result = FingerprintSearchEngine(store, cfg).search(args.image, with_trace=args.trace is not None)
+    finally:
+        if hasattr(store, "close"):
+            store.close()
 
     print(f"Ảnh đầu vào: {args.image.name}")
     if result.clusters:

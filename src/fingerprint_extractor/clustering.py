@@ -307,8 +307,12 @@ def orientation_vector(features: FingerprintFeatures | dict[str, Any]) -> np.nda
     """
     gf = _as_dict(features).get("global_features", {})
     theta = np.radians(_parse_orientation(gf))
-    rel = np.asarray(gf.get("orientation_reliability", np.ones((12, 12))), dtype=np.float64)
-    w = rel if rel.shape == (12, 12) else np.ones((12, 12))
+    rel_raw = gf.get("orientation_reliability")
+    if rel_raw is None:
+        w = np.ones((12, 12), dtype=np.float64)
+    else:
+        rel = np.asarray(rel_raw, dtype=np.float64)
+        w = rel if rel.shape == (12, 12) else np.ones((12, 12), dtype=np.float64)
     vec = np.concatenate([(w * np.cos(2 * theta)).ravel(), (w * np.sin(2 * theta)).ravel()])
     norm = float(np.linalg.norm(vec))
     return vec / norm if norm > 1e-9 else vec
@@ -316,7 +320,7 @@ def orientation_vector(features: FingerprintFeatures | dict[str, Any]) -> np.nda
 
 def _safe_l2_normalize_rows(mat: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(mat, axis=1, keepdims=True)
-    return np.where(norms > 1e-9, mat / norms, 0.0)
+    return np.divide(mat, norms, out=np.zeros_like(mat, dtype=np.float64), where=norms > 1e-9)
 
 
 def _kmeans_plus_plus_init(X: np.ndarray, k: int, rng: np.random.Generator) -> np.ndarray:

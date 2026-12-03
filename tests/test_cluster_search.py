@@ -5,11 +5,18 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 
 from fingerprint_extractor.clustering import fit_clusters, orientation_vector
-from fingerprint_extractor.search import FingerprintSearchEngine, JsonFeatureStore, SearchConfig
+from fingerprint_extractor.search import (
+    FingerprintSearchEngine,
+    JsonFeatureStore,
+    MongoFeatureStore,
+    SearchConfig,
+)
 
 
 def _doc(doc_id: str, angle: float, jitter: float) -> dict:
@@ -87,3 +94,160 @@ def test_search_falls_back_to_whole_database_without_orientation_model(tmp_path:
     assert eng.cluster_model is None and "mixed" in eng.cluster_note
     res = eng.search_features(docs[7], with_trace=False)
     assert res.clusters is None and res.results[0].id == "b_1"
+
+
+class _FakeCursor:
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self._rows = list(rows)
+
+    def sort(self, key: str, direction: int) -> "_FakeCursor":
+        self._rows.sort(key=lambda r: r.get(key, ""), reverse=(direction < 0))
+        return self
+
+    def __iter__(self):
+        return iter(self._rows)
+
+
+class _FakeCollection:
+    def __init__(self, docs: list[dict[str, Any]]) -> None:
+        self._docs = docs
+        self.find_calls: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+        self.find_one_calls: list[dict[str, Any]] = []
+        self.aggregate_calls: list[list[dict[str, Any]]] = []
+
+    def find_one(self, flt: dict[str, Any], proj: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        self.find_one_calls.append(flt)
+        for doc in self._docs:
+            if all(doc.get(k) == v for k, v in flt.items()):
+                if proj and proj.get("_id") == 0:
+                    return {k: v for k, v in doc.items() if k != "_id"}
+                return dict(doc)
+        return None
+
+    def aggregate(self, pipeline: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        self.aggregate_calls.append(pipeline)
+        counts: dict[Any, int] = {}
+        for doc in self._docs:
+            cid = doc.get("cluster_id")
+            counts[cid] = counts.get(cid, 0) + 1
+        return [{"_id": cid, "count": cnt} for cid, cnt in counts.items()]
+
+    def find(self, flt: dict[str, Any], proj: dict[str, Any] | None = None) -> _FakeCursor:
+        self.find_calls.append((flt, proj))
+        matched: list[dict[str, Any]] = []
+        for doc in self._docs:
+            ok = True
+            for k, v in flt.items():
+                if isinstance(v, dict) and "$in" in v:
+                    if doc.get(k) not in v["$in"]:
+                        ok = False
+                        break
+                elif doc.get(k) != v:
+                    ok = False
+                    break
+            if ok:
+                if proj:
+                    row = {}
+                    for pk, include in proj.items():
+                        if include == 1 and pk in doc:
+                            row[pk] = doc[pk]
+                    matched.append(row)
+                else:
+                    matched.append(dict(doc))
+        return _FakeCursor(matched)
+
+    def count_documents(self, _flt: dict[str, Any]) -> int:
+        return len(self._docs)
+
+
+class _FakeMongoClient:
+    def __init__(self, uri: str, fp_docs: list[dict[str, Any]], meta_docs: list[dict[str, Any]], **_kw: Any) -> None:
+        self.uri = uri
+        self.fp = _FakeCollection(fp_docs)
+        self.meta = _FakeCollection(meta_docs)
+        self.closed = False
+
+    def __getitem__(self, _db_name: str) -> Any:
+        client = self
+
+        class _DB:
+            def __getitem__(self, coll: str) -> _FakeCollection:
+                return client.meta if coll == "cluster_meta" else client.fp
+
+        return _DB()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_mongo_feature_store_queries_clusters_directly_without_full_load():
+    docs = [_doc(f"a_{i}", 20.0, 2.0 + i) for i in range(6)] + [_doc(f"b_{i}", 110.0, 2.0 + i) for i in range(6)]
+    model, labels, _ = fit_clusters(docs, k=2, method="orientation", pca_dims=4, n_init=4, seed=1)
+    stored_docs = [{**d, "cluster_id": int(cid)} for d, cid in zip(docs, labels)]
+    meta_docs = [{"_id": "kmeans_model", **model.to_dict()}]
+
+    created: list[_FakeMongoClient] = []
+
+    def factory(uri: str, **kw: Any) -> _FakeMongoClient:
+        c = _FakeMongoClient(uri, stored_docs, meta_docs, **kw)
+        created.append(c)
+        return c
+
+    store = MongoFeatureStore("mongodb://stub:27017", client_factory=factory)
+    eng = FingerprintSearchEngine(store, SearchConfig(n_probe=1, top_k=3, fusion="tiered"))
+
+    client = created[0]
+    assert eng.direct_cluster_query is True
+    assert len(eng) == 12
+    # Startup must NOT pull the entire fingerprints collection via find({})
+    assert len(client.meta.find_one_calls) == 1
+    assert len(client.fp.aggregate_calls) == 1
+    assert len(client.fp.find_calls) == 0
+
+    res = eng.search_features(docs[0], with_trace=True)
+    assert res.clusters is not None
+    assert len(res.clusters["probed"]) == 1
+    assert res.clusters["n_searched"] == 6
+    assert res.clusters["n_total"] == 12
+    assert res.results[0].id == "a_0"
+
+    # Exactly 2 MongoDB queries at search time: Tier 1 cluster_id $in, then Tier 2 id $in
+    assert len(client.fp.find_calls) == 2
+    tier1_filter, _ = client.fp.find_calls[0]
+    tier2_filter, tier2_proj = client.fp.find_calls[1]
+    assert tier1_filter == {"cluster_id": {"$in": res.clusters["probed"]}}
+    assert "id" in tier2_filter and "$in" in tier2_filter["id"]
+    assert tier2_proj == {"_id": 0, "id": 1, "local_features": 1}
+
+    store.close()
+    assert client.closed is True
+
+
+def test_mongo_feature_store_fallback_and_null_reliability_safety():
+    docs = [_doc(f"a_{i}", 20.0, 2.0 + i) for i in range(4)] + [_doc(f"b_{i}", 110.0, 2.0 + i) for i in range(4)]
+    model, labels, _ = fit_clusters(docs, k=2, method="orientation", pca_dims=4, n_init=4, seed=1)
+    stored_docs = [{**d, "cluster_id": int(cid)} for d, cid in zip(docs, labels)]
+    stored_docs[-1]["cluster_id"] = None  # Simulate 1 newly imported print without cluster_id
+    stored_docs[0]["global_features"]["orientation_reliability"] = None
+
+    meta_docs = [{"_id": "kmeans_model", **model.to_dict()}]
+    created: list[_FakeMongoClient] = []
+
+    def factory(uri: str, **kw: Any) -> _FakeMongoClient:
+        c = _FakeMongoClient(uri, stored_docs, meta_docs, **kw)
+        created.append(c)
+        return c
+
+    store = MongoFeatureStore("mongodb://stub:27017", client_factory=factory)
+    eng = FingerprintSearchEngine(store, SearchConfig(n_probe=1, top_k=3, fusion="tiered"))
+    assert eng.direct_cluster_query is False
+    assert eng.cluster_model is None
+    assert "chưa được gán cụm" in eng.cluster_note
+    # Fallback executed full global find({})
+    assert created[0].fp.find_calls[0][0] == {}
+
+    res = eng.search_features(stored_docs[0], with_trace=True)
+    assert res.clusters is None
+    assert res.results[0].id == "a_0"
+    store.close()
+
